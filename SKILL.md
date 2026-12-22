@@ -68,7 +68,11 @@ python "$HOME/.dsh/skills/onenote/scripts/onenote_text.py" settitle --page-id "P
 ## 规则和坑
 
 - **先 `find` 拿到 PAGE_ID，再写（或读）**。PAGE_ID 很长（如 `{3C2CF6F7-…}{1}{E19…}`），原样传。
-- 写入失败报 `0x80042030` 时，是 OneNote 开着模态弹窗（「共享」「Microsoft OneNote」提示框等）。脚本会在写入前自动 `WM_CLOSE` 这些 NUIDialog 弹窗；仍失败时输出里会列 `open_dialogs=…`。
+- 写入失败报 `0x80042030` 时，是 OneNote 开着模态弹窗（「共享」「Microsoft OneNote」提示框等）。脚本每次 COM 调用前都会自动 `WM_CLOSE` OneNote 的弹窗类窗口（NUIDialog / *Dialog*）；仍失败时输出里会列 `open_dialogs=…`。
+- **会话卡住的根因**：OneNote 的 COM 是单线程的，只要 OneNote 里有可见弹窗（如「共享」、CProgressDialogWindow 进度框）或处于受限沙箱里没法启动 OneNote，`GetHierarchy`/`GetPageContent` 之类的调用就会阻塞。
+  - `workspace-write` 等受限沙箱会话里，脚本**启动不了** OneNote（报 `Access denied` / `0x80080005 CO_E_SERVER_EXEC_FAILURE` 或挂住）。用之前先让用户**在桌面手动打开 OneNote 并关掉弹窗**；脚本发现 OneNote 没运行会立刻返回 `ERR_ONENOTE_NOT_RUNNING`。
+  - 脚本默认 30 秒超时（环境变量 `ONENOTE_TIMEOUT` 可调），超时返回 `ERR_TIMEOUT` 而不是挂死；看到它就提示用户打开 OneNote / 关弹窗后重试。
+  - 调用 `ops_bash` 跑脚本时 `timeoutMs` 别设太小（建议 ≥60000），否则会被转成后台任务显得像卡住；正常一次约 8 秒（PowerShell 启动 + Add-Type 编译 + COM）。
 - `append` 每次加一个独立的文字块（Outline），别对同一页连发几十次；一段话写成一个 `.md` 一次写入最省事。
 - `replace` 只删除包含文字（`<one:T>`）的 Outline，不动手写笔迹和插入的文件。
 - 写入 schema 固定用 `xs2013 = 2`；不要用 `0`/`1`（会报 `0x80042001`）。
@@ -78,7 +82,7 @@ python "$HOME/.dsh/skills/onenote/scripts/onenote_text.py" settitle --page-id "P
 
 ## 实现要点（维护时看）
 
-- `onenote_text.py` 只负责组织 JSON 规格 → 调 `onenote_text.ps1 -SpecJson`。PS1 文件需带 UTF-8 BOM（Windows PowerShell 5.1 否则会乱码导致解析错误）。
+- `onenote_text.py` 只负责组织 JSON 规格 → 调 `onenote_text.ps1 -SpecJson`（`subprocess.run(timeout=ONENOTE_TIMEOUT)`，默认 30s）。PS1 文件需带 UTF-8 BOM（Windows PowerShell 5.1 否则会乱码导致解析错误）。
 - PS 脚本走 `New-Object -ComObject OneNote.Application`：`GetHierarchy('', 4, [ref]$xml)` 找笔记本/分区/页面，`GetPageContent` 取页面 XML，改完 `UpdatePageContent($xml, [DateTime]::MinValue, 2)`。
 - 新建页：`CreateNewPage($sectionId, [ref]$newId, 0)` 后立刻 `GetPageContent` 取模板再写。
 - 弹窗检测用 user32 `EnumWindows` 找 ONENOTE 进程的可见 `NUIDialog`，`PostMessage(hwnd, 0x0010)` 关闭。

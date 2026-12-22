@@ -20,16 +20,19 @@ public class OneNoteWin {
     var res=new List<string>();
     EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p); if(p==pid && IsWindowVisible(h)){
       var cn=new StringBuilder(256); GetClassName(h,cn,256);
-      if(cn.ToString()=="NUIDialog"){ var t=new StringBuilder(512); GetWindowText(h,t,512); res.Add(h.ToInt64()+"|"+t.ToString()); }
+      var c=cn.ToString();
+      if(c=="NUIDialog" || c.IndexOf("Dialog", StringComparison.OrdinalIgnoreCase)>=0){
+        var t=new StringBuilder(512); GetWindowText(h,t,512); res.Add(h.ToInt64()+"|"+c+"|"+t.ToString());
+      }
     } return true; }, IntPtr.Zero);
     return res;
   }
   public static string CloseDialogs(uint pid){
     var closed=new List<string>();
     foreach(var d in VisibleDialogs(pid)){
-      var parts=d.Split(new char[]{'|'},2); IntPtr h=new IntPtr(long.Parse(parts[0]));
+      var parts=d.Split(new char[]{'|'},3); IntPtr h=new IntPtr(long.Parse(parts[0]));
       PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero);
-      closed.Add(parts.Length>1?parts[1]:parts[0]);
+      closed.Add(parts.Length>2 ? parts[1]+":"+parts[2] : parts[0]);
     }
     return string.Join("；", closed.ToArray());
   }
@@ -94,10 +97,17 @@ function Get-TextOfPage([string]$xml) {
 function Find-DialogsAfterFail {
   $procs = Get-Process ONENOTE -ErrorAction SilentlyContinue
   $names = @()
-  foreach ($p in $procs) { foreach ($d in [OneNoteWin]::VisibleDialogs([uint32]$p.Id)) { $names += ($d.Split('|'))[1] } }
+  foreach ($p in $procs) { foreach ($d in [OneNoteWin]::VisibleDialogs([uint32]$p.Id)) { $parts = $d.Split('|'); if ($parts.Length -gt 2) { $names += ($parts[1] + ':' + $parts[2]) } else { $names += $parts[1] } } }
   return ($names -join '、')
 }
 
+# 受限沙箱（workspace-write）里无法由脚本启动 OneNote：没运行就立刻报错，别让 COM 激活卡住
+$procs0 = Get-Process ONENOTE -ErrorAction SilentlyContinue
+if (-not $procs0) {
+  [Console]::Out.WriteLine('ERR_ONENOTE_NOT_RUNNING: 本机 OneNote 没开。请先在桌面打开 OneNote（并关掉弹窗）再重试；受限沙箱里脚本无法启动 OneNote。')
+  exit 2
+}
+[void](Clear-ModalDialogs)
 $on = New-Object -ComObject OneNote.Application
 
 function Invoke-Update([string]$xml) {
@@ -120,6 +130,7 @@ function Invoke-Update([string]$xml) {
 
 if ($action -eq 'find') {
   $xml = ''
+  [void](Clear-ModalDialogs)
   $on.GetHierarchy('', 4, [ref]$xml)
   [xml]$doc = $xml
   $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
@@ -140,6 +151,7 @@ if ($action -eq 'find') {
 } elseif ($action -eq 'show') {
   $id = [string]$spec.page_id
   $xml = ''
+  [void](Clear-ModalDialogs)
   $on.GetPageContent($id, [ref]$xml, 0)
   $r = Get-TextOfPage $xml
   [Console]::Out.WriteLine('TITLE|' + $r.title)
@@ -147,6 +159,7 @@ if ($action -eq 'find') {
 } elseif ($action -eq 'append' -or $action -eq 'replace' -or $action -eq 'settitle') {
   $id = [string]$spec.page_id
   $xml = ''
+  [void](Clear-ModalDialogs)
   $on.GetPageContent($id, [ref]$xml, 0)
   if ($action -eq 'replace') {
     foreach ($m in [regex]::Matches($xml, '(?s)<one:Outline\b[^>]*>.*?</one:Outline>')) {
@@ -154,10 +167,11 @@ if ($action -eq 'find') {
       if ($blk -notmatch '<one:T') { continue }
       $oid = [regex]::Match($blk, 'objectID="([^"]+)"').Groups[1].Value
       if ($oid) {
-        try { $on.DeletePageContent($id, $oid, [DateTime]::MinValue, $true) } catch { [Console]::Out.WriteLine('ERR_DEL ' + $_.Exception.Message.Trim()) }
+        try { [void](Clear-ModalDialogs); $on.DeletePageContent($id, $oid, [DateTime]::MinValue, $true) } catch { [Console]::Out.WriteLine('ERR_DEL ' + $_.Exception.Message.Trim()) }
       }
     }
     $xml = ''
+    [void](Clear-ModalDialogs)
     $on.GetPageContent($id, [ref]$xml, 0)
   }
   $title = [string]$spec.title
@@ -170,6 +184,7 @@ if ($action -eq 'find') {
   if (Invoke-Update $xml) { [Console]::Out.WriteLine('OK ' + $action) }
 } elseif ($action -eq 'new') {
   $xml = ''
+  [void](Clear-ModalDialogs)
   $on.GetHierarchy('', 4, [ref]$xml)
   [xml]$doc = $xml
   $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
@@ -186,8 +201,10 @@ if ($action -eq 'find') {
   }
   if (-not $secId) { [Console]::Out.WriteLine('ERR_SECTION_NOT_FOUND'); exit }
   $newId = ''
+  [void](Clear-ModalDialogs)
   $on.CreateNewPage($secId, [ref]$newId, 0)
   $xml = ''
+  [void](Clear-ModalDialogs)
   $on.GetPageContent($newId, [ref]$xml, 0)
   $title = [string]$spec.title
   if ($title) { $xml = Set-TitleXml $xml $title }
