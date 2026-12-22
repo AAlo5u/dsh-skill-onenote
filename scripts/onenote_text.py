@@ -61,9 +61,9 @@ def run_ps(spec):
         cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                "-File", PS1, "-SpecJson", path]
         try:
-            timeout = float(os.environ.get("ONENOTE_TIMEOUT", "30"))
+            timeout = float(os.environ.get("ONENOTE_TIMEOUT", "60"))
         except ValueError:
-            timeout = 30.0
+            timeout = 60.0
         try:
             p = subprocess.run(cmd, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as ex:
@@ -71,7 +71,7 @@ def run_ps(spec):
             err = (ex.stderr or b"").decode("utf-8", errors="replace")
             if out.strip():
                 sys.stdout.write(out)
-            sys.stderr.write("ERR_TIMEOUT: OneNote COM 调用超过 %gs 未返回（多半是 OneNote 开着弹窗/没响应，或这个会话的沙箱启动不了 OneNote）。请在桌面手动打开 OneNote、关掉弹窗后重试。\n" % timeout)
+            sys.stderr.write("ERR_TIMEOUT: OneNote COM 调用超过 %gs 未返回。若当前是 workspace-write 受限沙箱，请用 ops_bash 的 sandbox_permissions=\"danger-full-access\" 重跑；否则检查桌面 OneNote 是否被弹窗挡住或无响应（脚本不会自动关闭启动阶段弹窗）。\n" % timeout)
             if err.strip():
                 sys.stderr.write(err.rstrip() + "\n")
             sys.exit(124)

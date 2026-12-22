@@ -10,27 +10,34 @@ using System; using System.Text; using System.Collections.Generic; using System.
 public class OneNoteWin {
   public delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
-  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
-  public static List<string> VisibleDialogs(uint pid){
+  public static List<string> VisibleWindows(uint pid){
     var res=new List<string>();
     EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p); if(p==pid && IsWindowVisible(h)){
       var cn=new StringBuilder(256); GetClassName(h,cn,256);
-      var c=cn.ToString();
-      if(c=="NUIDialog" || c.IndexOf("Dialog", StringComparison.OrdinalIgnoreCase)>=0){
-        var t=new StringBuilder(512); GetWindowText(h,t,512); res.Add(h.ToInt64()+"|"+c+"|"+t.ToString());
-      }
+      var t=new StringBuilder(512); GetWindowText(h,t,512);
+      res.Add(h.ToInt64()+"|"+cn.ToString()+"|"+t.ToString());
     } return true; }, IntPtr.Zero);
     return res;
   }
-  public static string CloseDialogs(uint pid){
+  public static bool HasMainWindow(uint pid){
+    foreach(var w in VisibleWindows(pid)){ var parts=w.Split(new char[]{'|'},3); if(parts.Length>1 && parts[1]=="Framework::CFrame") return true; }
+    return false;
+  }
+  public static bool HasProgress(uint pid){
+    foreach(var w in VisibleWindows(pid)){ var parts=w.Split(new char[]{'|'},3); if(parts.Length>1 && parts[1].IndexOf("CProgressDialogWindow", StringComparison.OrdinalIgnoreCase)>=0) return true; }
+    return false;
+  }
+  public static string CloseNuiDialogs(uint pid){
     var closed=new List<string>();
-    foreach(var d in VisibleDialogs(pid)){
-      var parts=d.Split(new char[]{'|'},3); IntPtr h=new IntPtr(long.Parse(parts[0]));
+    foreach(var w in VisibleWindows(pid)){
+      var parts=w.Split(new char[]{'|'},3);
+      if(parts.Length<2 || parts[1]!="NUIDialog") continue;
+      IntPtr h=new IntPtr(long.Parse(parts[0]));
       PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero);
       closed.Add(parts.Length>2 ? parts[1]+":"+parts[2] : parts[0]);
     }
@@ -39,12 +46,17 @@ public class OneNoteWin {
 }
 "@
 
+# 只关闭已经就绪的主窗口上的 NUIDialog（例如「共享」弹窗）。
+# 绝不关闭启动阶段的 CProgressDialogWindow / NUIDialog：关掉它们会打断启动清理，导致「OneNote 似乎无法顺利启动」。
 function Clear-ModalDialogs {
   $closed = ''
   $procs = Get-Process ONENOTE -ErrorAction SilentlyContinue
   foreach ($p in $procs) {
-    $r = [OneNoteWin]::CloseDialogs([uint32]$p.Id)
-    if ($r) { $closed += $r + '；' }
+    try {
+      if (-not [OneNoteWin]::HasMainWindow([uint32]$p.Id)) { continue }
+      $r = [OneNoteWin]::CloseNuiDialogs([uint32]$p.Id)
+      if ($r) { $closed += $r + '；' }
+    } catch {}
   }
   if ($closed) { Start-Sleep -Milliseconds 700; [Console]::Out.WriteLine('DIALOGS_CLOSED ' + $closed) }
   return $closed
@@ -97,21 +109,92 @@ function Get-TextOfPage([string]$xml) {
 function Find-DialogsAfterFail {
   $procs = Get-Process ONENOTE -ErrorAction SilentlyContinue
   $names = @()
-  foreach ($p in $procs) { foreach ($d in [OneNoteWin]::VisibleDialogs([uint32]$p.Id)) { $parts = $d.Split('|'); if ($parts.Length -gt 2) { $names += ($parts[1] + ':' + $parts[2]) } else { $names += $parts[1] } } }
+  foreach ($p in $procs) {
+    try {
+      foreach ($d in [OneNoteWin]::VisibleWindows([uint32]$p.Id)) {
+        $parts = $d.Split([char[]]@('|'), 3)
+        if ($parts.Length -gt 2) { $names += ($parts[1] + ':' + $parts[2]) }
+      }
+    } catch {}
+  }
   return ($names -join '、')
 }
 
-# 受限沙箱（workspace-write）里无法由脚本启动 OneNote：没运行就立刻报错，别让 COM 激活卡住
-$procs0 = Get-Process ONENOTE -ErrorAction SilentlyContinue
-if (-not $procs0) {
-  [Console]::Out.WriteLine('ERR_ONENOTE_NOT_RUNNING: 本机 OneNote 没开。请先在桌面打开 OneNote（并关掉弹窗）再重试；受限沙箱里脚本无法启动 OneNote。')
-  exit 2
+# 探测当前进程对 OneNote 数据目录是否有写权限；受限沙箱里为否（OneNote 必须在非沙箱下运行）
+function Test-OneNoteDataWritable {
+  $candidates = @(
+    (Join-Path $env:LOCALAPPDATA 'Microsoft\OneNote\16.0'),
+    (Join-Path $env:LOCALAPPDATA 'Microsoft\OneNote')
+  )
+  foreach ($d in $candidates) {
+    if (-not (Test-Path -LiteralPath $d)) { continue }
+    $f = Join-Path $d ('.dsh_probe_' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+      [System.IO.File]::WriteAllText($f, 'probe')
+      Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+      return $true
+    } catch { }
+  }
+  return $false
 }
+
+# ---- 1) 权限闸门：受限沙箱里既起不了 OneNote 也连不上桌面 OneNote 的 COM ----
+if (-not (Test-OneNoteDataWritable)) {
+  [Console]::Out.WriteLine('ERR_SANDBOX_RESTRICTED: 当前会话是受限沙箱，对 OneNote 数据目录（%LOCALAPPDATA%\Microsoft\OneNote\16.0）没有写权限。在沙箱里启动的 OneNote 会卡在「正在清理上次打开之后的内容」后崩溃，COM 也会超时。请在 ops_bash 调用中传 sandbox_permissions="danger-full-access"（并写 justification）后重跑同一条命令；本脚本会在非沙箱权限下自动启动 OneNote 并等待就绪。不要在这个沙箱里直接 Start-Process ONENOTE.EXE。')
+  exit 3
+}
+
+function Get-OneNoteState {
+  $ps = @(Get-Process ONENOTE -ErrorAction SilentlyContinue)
+  if ($ps.Count -eq 0) { return 'none' }
+  foreach ($p in $ps) { try { if ([OneNoteWin]::HasMainWindow([uint32]$p.Id)) { return 'ready' } } catch {} }
+  foreach ($p in $ps) { try { if ([OneNoteWin]::HasProgress([uint32]$p.Id)) { return 'starting' } } catch {} }
+  return 'busy'
+}
+
+# ---- 2) 确保 OneNote 已经打开并出现主窗口（主窗口类名 Framework::CFrame） ----
+$exe = 'C:\Program Files\Microsoft Office\root\Office16\ONENOTE.EXE'
+$state = Get-OneNoteState
+$launched = $false
+if ($state -eq 'none') {
+  if (-not (Test-Path -LiteralPath $exe)) {
+    [Console]::Out.WriteLine('ERR_ONENOTE_NOT_INSTALLED: 找不到 ' + $exe)
+    exit 4
+  }
+  try {
+    Start-Process -FilePath $exe -ErrorAction Stop | Out-Null
+    $launched = $true
+    [Console]::Out.WriteLine('LAUNCHED_ONENOTE: 正在启动 OneNote 并等待主窗口就绪（不要关它的进度窗口）...')
+  } catch {
+    [Console]::Out.WriteLine('ERR_ONENOTE_LAUNCH: ' + $_.Exception.Message.Trim())
+    exit 4
+  }
+}
+$deadline = (Get-Date).AddSeconds(30)
+$sawProgress = ($state -eq 'starting')
+$ready = ($state -eq 'ready')
+while (-not $ready -and (Get-Date) -lt $deadline) {
+  Start-Sleep -Milliseconds 400
+  $state = Get-OneNoteState
+  if ($state -eq 'ready') { $ready = $true; break }
+  if ($state -eq 'starting') { $sawProgress = $true }
+  if ($state -eq 'none') { break }
+}
+if (-not $ready) {
+  if ($sawProgress -or $state -eq 'starting' -or $state -eq 'busy') {
+    $why = if ($sawProgress) { '启动清理/进度窗口还在' } else { 'OneNote 进程还在但主窗口未就绪' }
+    [Console]::Out.WriteLine('ERR_ONENOTE_STARTING: OneNote 30 秒内还没出现主窗口（' + $why + '）。脚本不会关闭启动阶段的进度窗口或弹窗（关掉会打断启动清理导致启动失败）。请：等 OneNote 主窗口出来后再重跑；若一直卡在「正在清理上次打开之后的内容」，先在桌面完全退出 OneNote，再从桌面重新打开。')
+    exit 5
+  }
+  [Console]::Out.WriteLine('ERR_ONENOTE_STARTUP_FAILED: OneNote 在出现主窗口前退出了。常见原因：进程是在受限沙箱里被拉起的，写不了 %LOCALAPPDATA%\Microsoft\OneNote\16.0。请在桌面启动 OneNote，等主窗口出现后再重试。')
+  exit 4
+}
+
+# ---- 3) 主窗口就绪后再清掉挡 COM 的 NUIDialog（例如「共享」弹窗） ----
 [void](Clear-ModalDialogs)
-$on = New-Object -ComObject OneNote.Application
+try { $on = New-Object -ComObject OneNote.Application } catch { [Console]::Out.WriteLine('ERR_COM_CREATE: ' + $_.Exception.Message.Trim()); exit 6 }
 
 function Invoke-Update([string]$xml) {
-  # 先清掉会挡住 COM 的模态弹窗
   [void](Clear-ModalDialogs)
   try {
     $on.UpdatePageContent($xml, [DateTime]::MinValue, 2)
@@ -122,7 +205,7 @@ function Invoke-Update([string]$xml) {
       [void](Clear-ModalDialogs)
       Start-Sleep -Milliseconds 300
       try { $on.UpdatePageContent($xml, [DateTime]::MinValue, 2); return $true }
-      catch { [Console]::Out.WriteLine('ERR_' + $msg + ' | open_dialogs=' + (Find-DialogsAfterFail)); return $false }
+      catch { [Console]::Out.WriteLine('ERR_' + $msg + ' | open_windows=' + (Find-DialogsAfterFail)); return $false }
     }
     [Console]::Out.WriteLine('ERR_' + $msg); return $false
   }
@@ -176,7 +259,7 @@ if ($action -eq 'find') {
   }
   $title = [string]$spec.title
   if ($title -and $action -ne 'settitle') { $xml = Set-TitleXml $xml $title }
-  if ($action -eq 'settitle') { $xml = Set-TitleXml $xml ([string]$spec.title); $xml = $xml }
+  if ($action -eq 'settitle') { $xml = Set-TitleXml $xml ([string]$spec.title) }
   if ($action -ne 'settitle') {
     $ol = New-OutlineXml $spec.blocks
     $xml = $xml.Replace('</one:Page>', $ol + '</one:Page>')
